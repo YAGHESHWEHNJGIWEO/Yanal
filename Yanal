@@ -1,0 +1,1259 @@
+-- Yanal.lua - Blade Ball (Luau, client executor)
+-- Ice-blue ring = trigger distance (grows with ball speed and lag)
+-- White rings   = distance of each ball coming at you; it blocks when they meet
+-- UNEXECUTE button, End key, or YanalUnload() removes everything.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+local TweenService = game:GetService("TweenService")
+
+local GLOBAL_KEY = "__AutoParryState"
+local env = (getgenv and getgenv()) or _G
+if env[GLOBAL_KEY] and env[GLOBAL_KEY].unload then
+    pcall(env[GLOBAL_KEY].unload)
+end
+
+local LocalPlayer = Players.LocalPlayer
+
+local Config = {
+    -- Seen in Dex on the training server, 2026-12-28
+    BallFolders = { "Balls", "TrainingBalls" },
+    AliveFolder = "Alive",
+    ParryKey = Enum.KeyCode.F, -- display label only
+    ParryVK = 0x46, -- Win32 virtual-key code for F, passed to keypress/keyrelease
+    -- From public scripts, not confirmed on this build
+    RealBallAttribute = "realBall",
+    TargetAttribute = "target",
+    BlockButtonPath = { "Hotbar", "Block" }, -- under PlayerGui; used while tabbed out or typing
+    VelocityChild = "zoomies", -- optional mover; ignored when absent
+
+    HideKey = Enum.KeyCode.RightShift,
+    ShutdownKey = Enum.KeyCode.End,
+
+    -- Timing. Uncalibrated against the live game.
+    LeadSeconds = 0.18, -- margin on top of measured lag
+    LeadMin = 0.04,
+    LeadMax = 0.50,
+    LeadStep = 0.01,
+    AutoTuneStep = 0.02,
+    LearnSamples = 5, -- clean blocks needed before the timing is corrected
+    LearnEarlier = 0.08, -- most the correction may press earlier
+    LearnLater = 0.05, -- most the correction may press later
+    FallbackPing = 0.08,
+    MaxPing = 0.40,
+    MaxJitterMargin = 0.10, -- most the spike guard adds on an unstable connection
+    StallAfter = 0.05, -- ball data older than this counts as a network stall
+    MaxPrediction = 0.30, -- longest gap the ball is predicted through
+    ShadowDistance = 8, -- unflagged parts this close to a real ball are its visual copy
+    SeparateAfter = 0.20, -- an unflagged part apart from the real ball this long is its own ball
+    ReleaseWindow = 0.40, -- block repeatedly this long after a held ball is let go
+    ContactPadding = 5, -- studs between centres at contact
+    CurveBias = 0.35, -- 0 = straight-line closing speed, 1 = full ball speed
+    MinSpeed = 2,
+    MaxSpeed = 5000, -- faster than this is treated as a teleport
+
+    HeldAfter = 0.35, -- a ball still this long is held; shorter is treated as lag
+
+    -- Clash: trading the ball with one player faster than a timed press can handle
+    ClashSlack = 0.02, -- seconds on top of lag that one timed press needs
+    ClashRally = 1.0, -- longest pause between exchanges that still counts as one rally
+    ClashGrace = 0.30, -- how much later than expected the ball may come back
+    ClashHold = 0.25,
+    ClashGapMin = 0.05, -- press spacing follows the ball's travel time between these two
+    ClashGapMax = 0.12,
+    ClashNewPartner = 0.75, -- share of the lag used for someone we have not traded with yet
+    ClashMaxLag = 1.0,
+}
+
+local State = {
+    Running = true,
+    Parry = true,
+    Clash = true,
+    Ring = true,
+    AutoTune = true,
+    SpikeGuard = true,
+    Learn = true,
+    Bias = 0, -- how much longer balls take to arrive than predicted
+    BiasSamples = {},
+    Log = {},
+    BallRings = true,
+    Snow = true,
+    Focused = true,
+    Pulse = true,
+    Jitter = 0,
+    WorstPing = Config.FallbackPing, -- worst of the last second, used only inside a clash
+    LastSpike = -math.huge,
+    ThreatCount = 0,
+    Apart = {}, -- [unflagged ball] = when it separated from the real one
+    Held = false,
+    Ping = Config.FallbackPing,
+    PingNow = Config.FallbackPing,
+    PingSamples = {},
+    NextPing = 0,
+    Balls = {}, -- [ball] = tracker
+    LastPress = -math.huge,
+    LastThreat = -math.huge,
+    LastDeath = -math.huge,
+    WasAlive = false,
+    Presses = 0,
+    LastClash = -math.huge,
+    ShownRadius = Config.ContactPadding,
+    NextStatus = 0,
+    Note = "No deaths yet",
+    Connections = {},
+    Objects = {},
+}
+
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(State.Connections, c)
+    return c
+end
+
+---------------------------------------------------------------- pure math
+
+local function median(list)
+    local copy = table.clone(list)
+    table.sort(copy)
+    return copy[math.ceil(#copy / 2)]
+end
+
+-- Distance at which the block has to be pressed.
+local function triggerRadius(speed, closing, lead, ping)
+    if speed < Config.MinSpeed then
+        return Config.ContactPadding
+    end
+    if closing <= 0 then
+        -- Ball is swinging round. Only react if it could turn and land inside the lag.
+        return Config.ContactPadding + speed * ping * 0.5
+    end
+    local effective = closing + (speed - closing) * Config.CurveBias
+    return Config.ContactPadding + effective * lead
+end
+
+---------------------------------------------------------------- block log and learned timing
+
+local function record(format, ...)
+    table.insert(State.Log, string.format("%.2f ", os.clock()) .. string.format(format, ...))
+    if #State.Log > 120 then table.remove(State.Log, 1) end
+end
+
+-- took = press until we saw the ball leave; planned = the lead that press used.
+local function learn(took, planned)
+    local samples = State.BiasSamples
+    table.insert(samples, took - planned)
+    if #samples > 9 then table.remove(samples, 1) end
+    if #samples >= Config.LearnSamples then
+        State.Bias = math.clamp(median(samples), -Config.LearnEarlier, Config.LearnLater)
+    end
+end
+
+---------------------------------------------------------------- lag
+
+local function samplePing(now)
+    if now < State.NextPing then return end
+    State.NextPing = now + 0.2
+    local ok, ms = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if not ok or type(ms) ~= "number" or ms ~= ms or ms <= 0 then return end
+    local samples = State.PingSamples
+    State.PingNow = ms / 1000
+    table.insert(samples, State.PingNow)
+    if #samples > 30 then table.remove(samples, 1) end
+
+    -- Median of the last ~2s ignores a lone spike but follows a real change.
+    local recent = {}
+    for i = math.max(1, #samples - 8), #samples do table.insert(recent, samples[i]) end
+    State.Ping = math.clamp(median(recent), 0, Config.MaxPing)
+
+    local worst = 0
+    for i = math.max(1, #samples - 4), #samples do worst = math.max(worst, samples[i]) end
+    State.WorstPing = math.min(worst, Config.ClashMaxLag)
+
+    -- How far the bad samples of the last ~6s sit above normal.
+    local sorted = table.clone(samples)
+    table.sort(sorted)
+    local high = sorted[math.max(1, math.floor(#sorted * 0.9))]
+    State.Jitter = math.clamp(high - State.Ping, 0, Config.MaxJitterMargin)
+    if ms / 1000 > State.Ping * 1.6 + 0.04 then State.LastSpike = now end
+end
+
+---------------------------------------------------------------- input
+
+-- Executor-provided key functions. Nothing is faked if they are missing.
+local sendKeyDown = keypress
+local sendKeyUp = keyrelease
+local InputReady = type(sendKeyDown) == "function" and type(sendKeyUp) == "function"
+
+-- keypress only reaches the focused window, so in the background the game's
+-- on-screen Block button is activated instead. Returns its live signal or nil.
+local function getBlockSignal()
+    local node = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    for _, name in ipairs(Config.BlockButtonPath) do
+        node = node and node:FindFirstChild(name)
+    end
+    if node and not node:IsA("GuiButton") then
+        node = node:FindFirstChildWhichIsA("GuiButton", true)
+    end
+    if not node then return nil, "Block button not found" end
+    if type(getconnections) ~= "function" then return nil, "getconnections missing" end
+    -- Only one signal is used, so a button wired to several does not block twice.
+    for _, event in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+        local ok, list = pcall(getconnections, node[event])
+        if ok and type(list) == "table" and #list > 0 then return node[event], event, list end
+    end
+    return nil, "Block button has no handlers"
+end
+
+local function pressButton()
+    local signal, _, list = getBlockSignal()
+    if not signal then return false end
+    if type(firesignal) == "function" then return (pcall(firesignal, signal)) end
+    local sent = false
+    for _, connection in ipairs(list) do
+        sent = pcall(function() connection:Fire() end) or sent
+    end
+    return sent
+end
+
+local function pressKey()
+    if not pcall(sendKeyDown, Config.ParryVK) then return false end
+    task.defer(function()
+        pcall(sendKeyUp, Config.ParryVK)
+    end)
+    return true
+end
+
+local function canUseKey()
+    return InputReady and State.Focused and UserInputService:GetFocusedTextBox() == nil
+end
+
+local function press(now)
+    local sent
+    if canUseKey() then sent = pressKey() else sent = pressButton() end
+    if sent then
+        State.LastPress = now
+        State.Presses += 1
+    end
+    return sent
+end
+
+---------------------------------------------------------------- ball tracking
+
+local function targetsMe(ball)
+    local target = ball:GetAttribute(Config.TargetAttribute)
+    if type(target) == "string" and target ~= "" then
+        return target == LocalPlayer.Name
+    end
+    local character = LocalPlayer.Character
+    local highlight = character and character:FindFirstChildOfClass("Highlight")
+    return highlight ~= nil and highlight.Enabled
+end
+
+local function untrack(ball)
+    local t = State.Balls[ball]
+    if t then
+        t.Connection:Disconnect()
+        State.Balls[ball] = nil
+    end
+end
+
+local function readTarget(ball)
+    local target = ball:GetAttribute(Config.TargetAttribute)
+    return type(target) == "string" and target ~= "" and target or nil
+end
+
+-- Seconds the ball needs from the player we are trading it with to us.
+local function tripTime(ball, t, root)
+    if t.FastSpeed < Config.MinSpeed then return math.huge end
+    local gap, nearest = math.huge, math.huge
+    local function consider(character)
+        if not character or character == LocalPlayer.Character then return end
+        local other = character:FindFirstChild("HumanoidRootPart")
+        if not other then return end
+        local distance = (other.Position - root.Position).Magnitude
+        nearest = math.min(nearest, distance)
+        if character.Name == t.Partner then gap = math.min(gap, distance) end
+    end
+    if not t.Partner and readTarget(ball) then return math.huge end
+    local aliveFolder = Workspace:FindFirstChild(Config.AliveFolder)
+    if aliveFolder then
+        for _, character in ipairs(aliveFolder:GetChildren()) do consider(character) end -- includes bots
+    else
+        for _, player in ipairs(Players:GetPlayers()) do consider(player.Character) end
+    end
+    if gap == math.huge then gap = nearest end -- no target attribute, or its name matches no character
+    return math.max(gap - Config.ContactPadding * 2, 0) / t.FastSpeed
+end
+
+-- Counts exchanges with one player. Anyone else getting the ball ends the rally at once.
+local function onTargetChanged(ball, t)
+    local now, me = os.clock(), LocalPlayer.Name
+    local old, target = t.Target, readTarget(ball)
+    if old == me and target and target ~= me then
+        local clash = now < t.ClashUntil
+        local took = t.TimedAt and now - t.TimedAt or -1
+        -- Learn only from clean blocks: one timed press, seen coming, stable connection.
+        local clean = t.TimedAt and t.TimedFair and not clash and State.Presses == t.TimedCount and State.LastSpike < t.TimedAt - 0.3
+            and math.abs(State.PingNow - t.TimedPing) < 0.03 and State.Jitter < 0.03
+        if clean then learn(took, t.TimedLead) end
+        record("BLOCK clash=%s took=%.3f planned=%.3f clean=%s speed=%.0f dist=%.0f ping=%.3f jitter=%.3f rally=%d presses=%d",
+            tostring(clash), took, t.TimedLead or -1, tostring(clean == true), t.Speed, t.TimedDistance or -1,
+            State.Ping, State.Jitter, t.Rally, State.Presses)
+    end
+    t.PressedAt, t.TimedAt, t.TimedLead, t.TimedDistance, t.Fair = nil, nil, nil, nil, false
+    if not target then
+        t.Cleared = true
+        return
+    end
+    local cleared = t.Cleared
+    t.Target, t.Cleared = target, false
+    if now - t.LastSwap > Config.ClashRally then t.Rally = 0 end
+
+    local partner
+    if target == me and old == me then
+        partner = t.Partner -- left and came back before we could see it
+        if not cleared then t.Rally += 1 end
+    elseif target == me then
+        partner = old
+    elseif old == me then
+        partner = target
+    end
+    if partner and partner == t.Partner then
+        t.Rally += 1
+    else
+        -- Receiving from someone new is the first exchange; sending to someone new is not one yet.
+        t.Partner, t.Rally = partner, (partner and target == me) and 1 or 0
+        t.ClashUntil = -math.huge
+    end
+    if partner then t.LastSwap = now end
+end
+
+local function track(ball)
+    local t = {
+        Position = ball.Position,
+        Time = os.clock(),
+        Measured = Vector3.new(0, 0, 0),
+        PressedAt = nil,
+        Target = readTarget(ball),
+        Partner = nil,
+        Rally = 0,
+        ClashUntil = -math.huge,
+        Speed = 0,
+        FastSpeed = 0, -- recent top speed; a bounce does not drop it to zero
+        Stale = 0,
+        LastSwap = -math.huge,
+    }
+    -- Event-driven, so a target that leaves and returns between two frames still re-arms.
+    t.Connection = ball:GetAttributeChangedSignal(Config.TargetAttribute):Connect(function()
+        onTargetChanged(ball, t)
+    end)
+    State.Balls[ball] = t
+    return t
+end
+
+-- Velocity, plus how long the ball's position has been stale.
+local function ballMotion(ball, t, now)
+    local position = ball.Position
+    if position ~= t.Position then
+        local elapsed = now - t.Time
+        if elapsed > 0 then
+            local v = (position - t.Position) / elapsed
+            if v.Magnitude < Config.MaxSpeed then
+                t.Measured = t.Measured:Lerp(v, 0.5)
+            end
+        end
+        t.Position = position
+        t.Time = now
+    end
+    local stale = now - t.Time
+
+    local reported = ball.AssemblyLinearVelocity
+    local mover = ball:FindFirstChild(Config.VelocityChild)
+    if mover and mover:IsA("LinearVelocity") and mover.VectorVelocity.Magnitude > reported.Magnitude then
+        reported = mover.VectorVelocity
+    end
+    local speed = reported.Magnitude
+    if speed >= Config.MinSpeed and speed < Config.MaxSpeed and speed > t.Measured.Magnitude * 0.25 then
+        return reported, stale
+    end
+    -- No usable reported velocity: a ball that stays put is held (Freeze, Infinity, ...).
+    if stale > 0.15 then t.Measured = Vector3.new(0, 0, 0) end
+    return t.Measured, 0
+end
+
+local function getRoot()
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return nil end
+    return character:FindFirstChild("HumanoidRootPart")
+end
+
+-- Every real ball, plus extra targeted balls that carry no realBall flag.
+local function collectBalls(now)
+    local balls, extras = {}, {}
+    for _, folderName in ipairs(Config.BallFolders) do
+        local folder = Workspace:FindFirstChild(folderName)
+        for _, ball in ipairs(folder and folder:GetChildren() or {}) do
+            if ball:IsA("BasePart") then
+                if ball:GetAttribute(Config.RealBallAttribute) == true then
+                    table.insert(balls, ball)
+                elseif ball:GetAttribute(Config.TargetAttribute) then
+                    table.insert(extras, ball)
+                end
+            end
+        end
+    end
+    local realCount = #balls
+    for extra in pairs(State.Apart) do
+        if not extra.Parent then State.Apart[extra] = nil end
+    end
+    for _, extra in ipairs(extras) do
+        local copy = false
+        for i = 1, realCount do
+            -- A visual copy trails further behind the faster the ball goes.
+            local slack = Config.ShadowDistance + balls[i].AssemblyLinearVelocity.Magnitude * 0.1
+            if (balls[i].Position - extra.Position).Magnitude < slack then
+                copy = true
+                break
+            end
+        end
+        -- Two split balls can cross paths, so once clearly apart they stay separate.
+        local since = State.Apart[extra]
+        if not copy then
+            State.Apart[extra] = since or now
+            table.insert(balls, extra)
+        elseif since and now - since >= Config.SeparateAfter then
+            table.insert(balls, extra)
+        else
+            State.Apart[extra] = nil
+        end
+    end
+    return balls
+end
+
+-- Balls aimed at us, most urgent first.
+local function scan(root, now, dt)
+    local seen, threats = {}, {}
+    local lead = Config.LeadSeconds + State.Ping + dt + (State.SpikeGuard and State.Jitter or 0)
+    if State.Learn then lead -= State.Bias end
+    State.Held = false
+    for _, ball in ipairs(collectBalls(now)) do
+        seen[ball] = true
+        local t = State.Balls[ball] or track(ball)
+        local velocity, stale = ballMotion(ball, t, now)
+        t.Speed = velocity.Magnitude
+        t.Stale = stale
+        t.FastSpeed = math.max(t.Speed, t.FastSpeed * math.exp(-2 * dt))
+        if t.Speed < Config.MinSpeed and now - t.Time > Config.HeldAfter then
+            t.PressedAt, t.HeldAt = nil, now -- held ball: re-arm for its release
+        end
+        if root then
+            local offset = root.Position - ball.Position
+            local distance = offset.Magnitude
+            local direction = distance > 0.01 and offset / distance or Vector3.new(0, 1, 0)
+            local closing = (velocity - root.AssemblyLinearVelocity):Dot(direction)
+            if stale > math.max(Config.StallAfter, dt * 1.5) then
+                if stale < 1 then
+                    State.LastSpike = now
+                    if now < t.ClashUntil then t.ClashUntil = math.max(t.ClashUntil, now + 0.1) end
+                end
+                -- The ball keeps flying on the server while our data is stuck.
+                if State.SpikeGuard and closing > 0 then
+                    distance = math.max(0, distance - closing * math.min(stale, Config.MaxPrediction))
+                end
+            end
+            if targetsMe(ball) then
+                State.Held = State.Held or t.Speed < Config.MinSpeed
+                local radius = t.Speed < Config.MinSpeed and 0 or triggerRadius(t.Speed, closing, lead, State.Ping)
+                if distance > radius and closing > 0 and t.Speed >= Config.MinSpeed then t.Fair = true end -- there was time to react
+                State.LastFair = t.Fair == true
+                table.insert(threats, {
+                    Tracker = t,
+                    Distance = distance,
+                    Radius = radius,
+                    Speed = t.Speed,
+                })
+            end
+        end
+    end
+    for ball in pairs(State.Balls) do
+        if not seen[ball] then untrack(ball) end
+    end
+    table.sort(threats, function(a, b) return a.Distance - a.Radius < b.Distance - b.Radius end)
+    return threats, lead
+end
+
+---------------------------------------------------------------- clash
+
+-- Returns the press spacing while a clash is on, or nil.
+local function clashGap(root, now, dt)
+    local gap
+    local lag = State.Ping + State.Jitter + dt + Config.ClashSlack
+    for ball, t in pairs(State.Balls) do
+        local trip = tripTime(ball, t, root)
+        local worst = math.max(lag, State.WorstPing + dt + Config.ClashSlack, t.Stale)
+        -- A clash that is already going is not dropped over a small change in distance or ping.
+        if now < t.ClashUntil then worst *= 1.25 end
+
+        local wait = math.min(Config.ClashRally, trip * 2 + worst + Config.ClashGrace) + math.min(t.Stale, 1)
+        -- Someone who already traded with us counts at full lag. A new partner only counts when
+        -- they are so close that waiting to see their throw would be too late.
+        local reach = t.Rally >= 2 and worst or lag * Config.ClashNewPartner
+        if trip < reach and now - t.LastSwap < wait then t.ClashUntil = now + Config.ClashHold end
+        if now < t.ClashUntil then
+            State.LastClash = now
+            gap = math.min(gap or math.huge, math.clamp(trip, Config.ClashGapMin, Config.ClashGapMax))
+        end
+    end
+    return gap
+end
+
+---------------------------------------------------------------- auto-tune
+
+local function setLead(value)
+    Config.LeadSeconds = math.clamp(math.floor(value * 100 + 0.5) / 100, Config.LeadMin, Config.LeadMax)
+end
+
+local function onDeath(now)
+    if now - State.LastDeath < 2 then return end
+    State.LastDeath = now
+    if not State.Parry or now - State.LastThreat > 0.6 then return end
+    local age = now - State.LastPress
+    local change = 0
+    if now - State.LastClash < Config.ClashHold then
+        State.Note = "Died in a clash"
+    elseif now - State.LastSpike < 0.6 then
+        State.Note = "Died to a lag spike"
+    elseif not State.LastFair then
+        State.Note = "Died: thrown too close to react"
+    elseif age > 1.5 then
+        State.Note, change = "Died: no block sent", Config.AutoTuneStep
+    elseif age <= State.Ping + 0.04 then
+        State.Note, change = string.format("Died: block LATE (%.2fs)", age), Config.AutoTuneStep
+    elseif age > Config.LeadSeconds + State.Ping + 0.35 then
+        State.Note, change = string.format("Died: block EARLY (%.2fs)", age), -Config.AutoTuneStep
+    else
+        State.Note = string.format("Died: block refused (%.2fs)", age)
+    end
+    record("DEATH %s speed=%.0f dist=%.0f ping=%.3f worst=%.3f jitter=%.3f rally=%d bias=%.3f lead=%.2f", State.Note,
+        State.LastSpeed or -1, State.LastDistance or -1, State.Ping, State.WorstPing, State.Jitter, State.LastRally or 0, State.Bias, Config.LeadSeconds)
+    if State.AutoTune and change ~= 0 then setLead(Config.LeadSeconds + change) end
+end
+
+---------------------------------------------------------------- rings
+
+local function makeRing(color)
+    local ring = Instance.new("CylinderHandleAdornment")
+    ring.Height = 0.15
+    ring.CFrame = CFrame.new(0, -2.5, 0) * CFrame.Angles(math.rad(90), 0, 0)
+    ring.Color3 = color
+    ring.Transparency = 0.25
+    ring.AlwaysOnTop = true
+    ring.ZIndex = 1
+    ring.Visible = false
+    ring.Parent = Workspace.Terrain
+    table.insert(State.Objects, ring)
+    return ring
+end
+
+local ICE = Color3.fromRGB(125, 214, 255)
+local FROST = Color3.fromRGB(236, 247, 255)
+local MUTED = Color3.fromRGB(150, 178, 214)
+local BERRY = Color3.fromRGB(255, 92, 122)
+local PINE = Color3.fromRGB(94, 226, 170)
+local GOLD = Color3.fromRGB(255, 205, 110)
+
+local triggerRing = makeRing(ICE)
+local pulseRing = makeRing(ICE)
+local ballRings = { makeRing(FROST), makeRing(FROST), makeRing(FROST) }
+
+local function drawRing(ring, root, radius)
+    ring.Adornee = root
+    ring.Radius = radius
+    ring.InnerRadius = math.max(radius - 0.5, 0)
+    ring.Visible = true
+end
+
+---------------------------------------------------------------- UI
+
+local unload
+local gui, panel, mini
+local view = {} -- labels and shapes that updateGui changes
+local flakes = {}
+local accented = {} -- { object, property } pairs that follow the accent color
+local restyles = {} -- functions rerun when the accent changes
+local accent = ICE
+local random = Random.new()
+
+local function new(class, props, parent)
+    local object = Instance.new(class)
+    for key, value in pairs(props) do object[key] = value end
+    object.Parent = parent
+    return object
+end
+
+local function corner(parent, radius)
+    return new("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local function stroke(parent, color, transparency, thickness)
+    return new("UIStroke", {
+        Color = color, Transparency = transparency, Thickness = thickness or 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, parent)
+end
+
+local function colors(...)
+    local list, points = { ... }, {}
+    for i, color in ipairs(list) do
+        points[i] = ColorSequenceKeypoint.new((i - 1) / (#list - 1), color)
+    end
+    return ColorSequence.new(points)
+end
+
+local function fades(...)
+    local list, points = { ... }, {}
+    for i, value in ipairs(list) do
+        points[i] = NumberSequenceKeypoint.new((i - 1) / (#list - 1), value)
+    end
+    return NumberSequence.new(points)
+end
+
+local function gradient(parent, sequence, rotation, transparency)
+    local g = new("UIGradient", { Color = sequence, Rotation = rotation or 0 }, parent)
+    if transparency then g.Transparency = transparency end
+    return g
+end
+
+local function text(parent, props)
+    local all = {
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 13,
+        TextColor3 = FROST, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3,
+    }
+    for key, value in pairs(props) do all[key] = value end
+    return new("TextLabel", all, parent)
+end
+
+local function tween(object, props, time, style)
+    TweenService:Create(object, TweenInfo.new(time or 0.18, style or Enum.EasingStyle.Quad), props):Play()
+end
+
+local function isPointer(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function box(parent, x, y, w, h, color, radius, z)
+    local b = new("Frame", {
+        Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h),
+        BackgroundColor3 = color, BorderSizePixel = 0, ZIndex = z or 2,
+    }, parent)
+    if radius then corner(b, radius) end
+    return b
+end
+
+local function follow(object, property)
+    object[property] = accent
+    table.insert(accented, { object, property })
+    return object
+end
+
+local function label(parent, x, y, w, h, content, size, color, font, align)
+    return text(parent, {
+        Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), Text = content, TextSize = size,
+        TextColor3 = color or FROST, Font = Enum.Font[font or "GothamMedium"], TextXAlignment = Enum.TextXAlignment[align or "Left"],
+    })
+end
+
+local function hover(button, target, property, idle, lit)
+    connect(button.MouseEnter, function() tween(target, { [property] = lit }, 0.12) end)
+    connect(button.MouseLeave, function() tween(target, { [property] = idle }, 0.2) end)
+end
+
+local function restyle(fn)
+    table.insert(restyles, fn)
+    fn()
+end
+
+local WHITE = Color3.new(1, 1, 1)
+local COAL = Color3.fromRGB(8, 11, 19)
+local DEEP = Color3.fromRGB(18, 28, 50)
+local SIDE = Color3.fromRGB(12, 17, 28)
+local SLAB = Color3.fromRGB(20, 28, 44)
+local LINE = Color3.fromRGB(40, 54, 78)
+local W, H, SIDEBAR = 720, 560, 184
+local INNER = W - SIDEBAR - 40
+local MINI_W = 284
+local LANE = INNER - 60 -- pixels between "you" and the right end of the live lane
+
+local pages, tabs = {}, {}
+
+local function openPage(name)
+    for key, page in pairs(pages) do
+        page.Visible = key == name
+    end
+    local page = pages[name]
+    page.Position = UDim2.fromOffset(SIDEBAR + 34, 72)
+    tween(page, { Position = UDim2.fromOffset(SIDEBAR + 20, 72) }, 0.28, Enum.EasingStyle.Quint)
+    for key, tab in pairs(tabs) do
+        tween(tab.Label, { TextColor3 = key == name and FROST or MUTED })
+    end
+    tween(view.TabGlow, { Position = UDim2.fromOffset(12, tabs[name].Y) }, 0.3, Enum.EasingStyle.Quint)
+    view.Title.Text = name
+end
+
+-- Titled group of rows. Returns the slab and the y position below it.
+local function section(page, y, title, height)
+    follow(box(page, 2, y + 2, 3, 12, ICE, 2), "BackgroundColor3")
+    follow(label(page, 12, y, INNER - 12, 16, title, 12, nil, "GothamBlack"), "TextColor3")
+    local slab = box(page, 0, y + 22, INNER, height, SLAB, 10)
+    slab.BackgroundTransparency = 0.18
+    stroke(slab, LINE, 0.25)
+    return slab, y + 22 + height + 16
+end
+
+local function divider(slab, y)
+    gradient(box(slab, 14, y, INNER - 28, 1, LINE), colors(WHITE, WHITE), 0, fades(1, 0, 0, 1))
+end
+
+-- The whole row is clickable, not just the pill.
+local function switch(slab, y, name, detail, key)
+    if y > 0 then divider(slab, y) end
+    local row = new("TextButton", {
+        Position = UDim2.fromOffset(4, y + 4), Size = UDim2.fromOffset(INNER - 8, 40), Text = "", AutoButtonColor = false,
+        BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 2,
+    }, slab)
+    corner(row, 7)
+    hover(row, row, "BackgroundTransparency", 1, 0.95)
+    label(row, 10, 3, 340, 17, name, 14, FROST, "GothamBold")
+    label(row, 10, 21, 380, 14, detail, 12, MUTED)
+    local pill = box(row, INNER - 66, 9, 46, 22, LINE, 11, 3)
+    local halo = stroke(pill, ICE, 1, 3)
+    local knob = box(pill, 3, 3, 16, 16, FROST, 8, 4)
+    local function show()
+        local on = State[key]
+        tween(pill, { BackgroundColor3 = on and accent or LINE })
+        tween(halo, { Color = accent, Transparency = on and 0.75 or 1 })
+        tween(knob, { Position = UDim2.fromOffset(on and 27 or 3, 3), BackgroundColor3 = on and COAL or MUTED }, 0.25, Enum.EasingStyle.Back)
+    end
+    connect(row.MouseButton1Click, function()
+        State[key] = not State[key]
+        show()
+    end)
+    restyle(show)
+end
+
+local function setAccent(color)
+    accent = color
+    for _, item in ipairs(accented) do tween(item[1], { [item[2]] = color }) end
+    for _, fn in ipairs(restyles) do fn() end
+end
+
+-- Stroke whose light travels around the edge. updateGui turns it.
+local function liveBorder(parent)
+    local g = gradient(stroke(parent, WHITE, 0, 1.6), colors(WHITE, WHITE), 0)
+    restyle(function()
+        g.Color = colors(accent, FROST, accent, accent:Lerp(COAL, 0.75), accent:Lerp(COAL, 0.75), accent)
+    end)
+    return g
+end
+
+local function pop()
+    view.Scale.Scale = view.Fit * 0.94
+    tween(view.Scale, { Scale = view.Fit }, 0.35, Enum.EasingStyle.Back)
+end
+
+local function buildGui()
+    gui = new("ScreenGui", {
+        Name = "Yanal", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 50,
+        ZIndexBehavior = Enum.ZIndexBehavior.Global,
+    })
+    table.insert(State.Objects, gui)
+    local hosted = pcall(function()
+        gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+    end)
+    if not hosted then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+    local camera = Workspace.CurrentCamera
+    local screen = camera and camera.ViewportSize or Vector2.new(1280, 720)
+    view.Fit = math.clamp(math.min(screen.X / (W + 40), screen.Y / (H + 40)), 0.5, 1)
+
+    panel = new("Frame", {
+        Size = UDim2.fromOffset(W, H), Position = UDim2.new(0.5, -W * view.Fit / 2, 0.5, -H * view.Fit / 2),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0, Active = true,
+    }, gui)
+    corner(panel, 14)
+    gradient(panel, colors(DEEP, COAL, COAL), 60)
+    view.Scale = new("UIScale", { Scale = view.Fit }, panel)
+    view.Border = liveBorder(panel)
+    -- Soft glow around the window
+    view.Glow = {}
+    for i = 1, 5 do
+        local g = follow(box(panel, -i * 5, -i * 5, W + i * 10, H + i * 10, ICE, 14 + i * 5, 0), "BackgroundColor3")
+        g.BackgroundTransparency = 0.95
+        view.Glow[i] = g
+    end
+
+    -- Aurora and snow behind the page content
+    view.Sky = new("Frame", {
+        Position = UDim2.fromOffset(SIDEBAR, 4), Size = UDim2.fromOffset(W - SIDEBAR - 6, H - 8),
+        BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 1,
+    }, panel)
+    view.Aurora = {}
+    for i, angle in ipairs({ 35, 115 }) do
+        local sheet = box(view.Sky, 0, 0, W - SIDEBAR - 6, H - 8, WHITE, 12, 1)
+        local g = gradient(sheet, colors(WHITE, WHITE), angle, fades(1, 1, 0.84, 1, 1))
+        restyle(function() g.Color = colors(accent, i == 1 and Color3.fromRGB(120, 110, 255) or accent) end)
+        view.Aurora[i] = g
+    end
+    for i = 1, 40 do
+        local size = random:NextInteger(2, 4)
+        local dot = box(view.Sky, 0, 0, size, size, FROST, 2, 1)
+        dot.BackgroundTransparency = 0.85 - size * 0.1
+        flakes[i] = {
+            Object = dot, X = random:NextNumber(), Y = random:NextNumber(),
+            Fall = 0.03 + size * 0.02, Sway = random:NextNumber(0, 6.28),
+        }
+    end
+
+    -- Sidebar
+    local side = box(panel, 0, 0, SIDEBAR, H, SIDE, 14)
+    side.BackgroundTransparency = 0.1
+    gradient(box(side, SIDEBAR - 1, 0, 1, H, LINE, nil, 3), colors(WHITE, WHITE), 90, fades(1, 0, 0, 1))
+    -- Icicles hanging from the top edge
+    for i, length in ipairs({ 13, 24, 9, 18, 31, 12, 20, 8, 27, 14, 10, 19 }) do
+        local spike = box(side, 14 + (i - 1) * 13, 0, 9, length, WHITE, 4, 3)
+        gradient(spike, colors(FROST, Color3.fromRGB(74, 128, 176)), 90, fades(0, 0.15, 0.7))
+    end
+    box(side, 12, 0, SIDEBAR - 24, 5, FROST, 3, 4)
+    local logo = label(side, 20, 46, 156, 36, "YANAL", 36, WHITE, "GothamBlack")
+    view.Shine = gradient(logo, colors(WHITE, WHITE), 20)
+    restyle(function() view.Shine.Color = colors(accent, accent, WHITE, accent, accent) end)
+    label(side, 22, 84, 140, 14, "Blade Ball", 12, MUTED)
+
+    view.TabGlow = box(side, 12, 120, SIDEBAR - 24, 40, WHITE, 9, 2)
+    local tabGradient = gradient(view.TabGlow, colors(WHITE, WHITE), 0, fades(0.55, 1))
+    restyle(function() tabGradient.Color = colors(accent, accent) end)
+    follow(box(view.TabGlow, 0, 10, 3, 20, ICE, 2, 4), "BackgroundColor3")
+    for i, name in ipairs({ "Combat", "Visuals", "Stats", "Settings" }) do
+        local y = 120 + (i - 1) * 46
+        local button = new("TextButton", {
+            Position = UDim2.fromOffset(12, y), Size = UDim2.fromOffset(SIDEBAR - 24, 40), Text = "", AutoButtonColor = false,
+            BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 3,
+        }, side)
+        corner(button, 9)
+        hover(button, button, "BackgroundTransparency", 1, 0.94)
+        tabs[name] = { Label = label(button, 18, 0, 120, 40, name, 14, MUTED, "GothamBold"), Y = y }
+        connect(button.MouseButton1Click, function() openPage(name) end)
+        pages[name] = new("Frame", {
+            Position = UDim2.fromOffset(SIDEBAR + 20, 72), Size = UDim2.fromOffset(INNER, H - 88),
+            BackgroundTransparency = 1, Visible = false, ZIndex = 2,
+        }, panel)
+    end
+
+    local quit = new("TextButton", {
+        Position = UDim2.fromOffset(12, H - 54), Size = UDim2.fromOffset(SIDEBAR - 24, 40), Text = "UNEXECUTE",
+        Font = Enum.Font.GothamBlack, TextSize = 13, TextColor3 = BERRY, AutoButtonColor = false,
+        BackgroundColor3 = Color3.fromRGB(46, 20, 32), BorderSizePixel = 0, ZIndex = 3,
+    }, side)
+    corner(quit, 9)
+    stroke(quit, BERRY, 0.5)
+    hover(quit, quit, "BackgroundColor3", Color3.fromRGB(46, 20, 32), Color3.fromRGB(92, 30, 50))
+    connect(quit.MouseButton1Click, function() unload() end)
+
+    -- Top bar, also the drag handle
+    local header = new("Frame", {
+        Position = UDim2.fromOffset(SIDEBAR, 0), Size = UDim2.fromOffset(W - SIDEBAR, 62),
+        BackgroundTransparency = 1, Active = true, ZIndex = 3,
+    }, panel)
+    view.Title = label(header, 20, 18, 200, 30, "", 26, FROST, "GothamBlack")
+    local badge = box(header, W - SIDEBAR - 262, 18, 204, 30, SLAB, 15, 3)
+    view.BadgeEdge = stroke(badge, PINE, 0.5)
+    view.Dot = box(badge, 13, 11, 8, 8, PINE, 4, 4)
+    view.State = label(badge, 30, 0, 170, 30, "Safe", 12, FROST, "GothamBold")
+
+    -- Minimized bar
+    mini = box(gui, 0, 0, MINI_W, 46, WHITE, 12)
+    mini.Active, mini.Visible = true, false
+    gradient(mini, colors(DEEP, COAL), 20)
+    view.MiniBorder = liveBorder(mini)
+    follow(label(mini, 16, 0, 70, 46, "YANAL", 17, nil, "GothamBlack"), "TextColor3")
+    view.MiniDot = box(mini, 90, 19, 8, 8, PINE, 4, 4)
+    view.MiniState = label(mini, 106, 0, 136, 46, "Safe", 12, FROST, "GothamBold")
+    local function sizeButton(parent, x, y, symbol, minimize)
+        local b = new("TextButton", {
+            Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(30, 30), Text = symbol, Font = Enum.Font.GothamBold,
+            TextSize = 18, TextColor3 = FROST, BackgroundColor3 = SLAB, BorderSizePixel = 0, AutoButtonColor = false, ZIndex = 4,
+        }, parent)
+        corner(b, 9)
+        stroke(b, LINE, 0)
+        hover(b, b, "BackgroundColor3", SLAB, LINE)
+        connect(b.MouseButton1Click, function()
+            -- The bar and the window share a top-right corner, so the button stays under the cursor.
+            local from, to, shift = mini, panel, MINI_W - W * view.Fit
+            if minimize then from, to, shift = panel, mini, W * view.Fit - MINI_W end
+            local at = from.Position
+            to.Position = UDim2.new(at.X.Scale, at.X.Offset + shift, at.Y.Scale, at.Y.Offset)
+            from.Visible, to.Visible = false, true
+            if not minimize then pop() end
+        end)
+    end
+    sizeButton(header, W - SIDEBAR - 48, 18, "-", true)
+    sizeButton(mini, MINI_W - 38, 8, "+", false)
+
+    local dragStart, panelStart, sliding, dragged
+    for _, handle in ipairs({ header, side, mini }) do
+        connect(handle.InputBegan, function(input)
+            if isPointer(input) then
+                dragged = handle == mini and mini or panel
+                dragStart, panelStart = input.Position, dragged.Position
+            end
+        end)
+    end
+
+    -- Combat: live lane. You are on the left, balls fly in from the right.
+    local slab, y = section(pages.Combat, 0, "LIVE", 64)
+    box(slab, 30, 31, LANE, 2, LINE, 1, 2)
+    view.Zone = follow(box(slab, 30, 12, 0, 40, ICE, 6, 2), "BackgroundColor3")
+    gradient(view.Zone, colors(WHITE, WHITE), 0, fades(0.85, 0.45))
+    view.ZoneEdge = follow(box(slab, 30, 10, 2, 44, ICE, 1, 3), "BackgroundColor3")
+    local you = box(slab, 22, 24, 16, 16, FROST, 8, 4)
+    view.YouHalo = follow(stroke(you, ICE, 0.4, 3), "Color")
+    view.LaneBalls = {}
+    for i = 1, 3 do
+        local ball = box(slab, 0, 25, 14, 14, GOLD, 7, 5)
+        ball.Visible = false
+        view.LaneBalls[i] = { Object = ball, Halo = stroke(ball, GOLD, 0.6, 4) }
+    end
+    view.LaneIdle = label(slab, 30, 6, LANE, 20, "No ball on you", 12, MUTED, "GothamMedium", "Center")
+
+    slab, y = section(pages.Combat, y, "BLOCKING", 144)
+    switch(slab, 0, "Auto parry", "Blocks when the ball reaches the ring", "Parry")
+    switch(slab, 48, "Auto clash", "Keeps blocking while you trade with the same player", "Clash")
+    switch(slab, 96, "Spike guard", "Predicts the ball when your connection freezes", "SpikeGuard")
+    slab = section(pages.Combat, y, "TIMING", 156)
+    label(slab, 14, 10, 200, 17, "Block timing", 14, FROST, "GothamBold")
+    view.Lead = follow(label(slab, INNER - 114, 10, 100, 17, "", 14, nil, "GothamBold", "Right"), "TextColor3")
+    view.Track = new("TextButton", {
+        Position = UDim2.fromOffset(14, 32), Size = UDim2.fromOffset(INNER - 28, 22), Text = "", AutoButtonColor = false,
+        BackgroundTransparency = 1, ZIndex = 5,
+    }, slab)
+    box(slab, 14, 40, INNER - 28, 6, LINE, 3, 3)
+    view.Fill = follow(box(slab, 14, 40, 10, 6, ICE, 3, 4), "BackgroundColor3")
+    gradient(view.Fill, colors(Color3.fromRGB(120, 130, 160), WHITE), 0)
+    view.Knob = box(slab, 14, 35, 16, 16, FROST, 8, 5)
+    follow(stroke(view.Knob, ICE, 0.5, 3), "Color")
+    switch(slab, 108, "Learn from blocks", "Corrects the timing using when your blocks really land", "Learn")
+    switch(slab, 60, "Auto-tune", "Fixes the timing after early or late deaths", "AutoTune")
+
+    local function slide(input)
+        local share = (input.Position.X - view.Track.AbsolutePosition.X) / view.Track.AbsoluteSize.X
+        setLead(Config.LeadMin + math.clamp(share, 0, 1) * (Config.LeadMax - Config.LeadMin))
+    end
+    connect(view.Track.InputBegan, function(input)
+        if isPointer(input) then
+            sliding = true
+            slide(input)
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        if sliding then
+            slide(input)
+        elseif dragStart then
+            local d = input.Position - dragStart
+            dragged.Position = UDim2.new(panelStart.X.Scale, panelStart.X.Offset + d.X, panelStart.Y.Scale, panelStart.Y.Offset + d.Y)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if isPointer(input) then dragStart, sliding = nil, false end
+    end)
+
+    -- Visuals
+    slab, y = section(pages.Visuals, 0, "RINGS", 144)
+    switch(slab, 0, "Trigger ring", "Shows where the block happens", "Ring")
+    switch(slab, 48, "Ball rings", "One ring for each ball coming at you", "BallRings")
+    switch(slab, 96, "Block pulse", "Shockwave around you on every block", "Pulse")
+    slab = section(pages.Visuals, y, "MENU", 108)
+    switch(slab, 0, "Snow and aurora", "Moving background behind the menu", "Snow")
+    divider(slab, 48)
+    label(slab, 14, 48, 200, 60, "Accent color", 14, FROST, "GothamBold")
+    for i, color in ipairs({ ICE, Color3.fromRGB(150, 130, 255), PINE, GOLD, BERRY }) do
+        local swatch = new("TextButton", {
+            Position = UDim2.fromOffset(INNER - 14 - (6 - i) * 38 + 8, 63), Size = UDim2.fromOffset(30, 30), Text = "",
+            BackgroundColor3 = color, BorderSizePixel = 0, AutoButtonColor = false, ZIndex = 3,
+        }, slab)
+        corner(swatch, 15)
+        local edge = stroke(swatch, FROST, 1, 2)
+        restyle(function() tween(edge, { Transparency = accent == color and 0 or 1 }) end)
+        connect(swatch.MouseButton1Click, function() setAccent(color) end)
+    end
+
+    -- Stats
+    slab, y = section(pages.Stats, 0, "BALL", 76)
+    for i, name in ipairs({ "Distance", "Trigger", "Speed", "Blocks" }) do
+        local x = 16 + (i - 1) * 121
+        view[name] = label(slab, x, 12, 112, 32, "-", 28, FROST, "GothamBlack")
+        label(slab, x, 48, 112, 14, name, 12, MUTED)
+    end
+    slab, y = section(pages.Stats, y, "CONNECTION", 104)
+    view.Lag = label(slab, 16, 26, 120, 30, "0 ms", 26, FROST, "GothamBlack")
+    view.LagState = label(slab, 16, 58, 110, 14, "Steady", 12, MUTED)
+    view.Bars = {}
+    for i = 1, 30 do
+        local bar = box(slab, 144 + (i - 1) * 11, 90, 7, 3, ICE, 3, 3)
+        bar.AnchorPoint = Vector2.new(0, 1)
+        gradient(bar, colors(WHITE, Color3.fromRGB(110, 120, 150)), 90)
+        view.Bars[i] = bar
+    end
+    slab = section(pages.Stats, y, "LAST DEATH", 48)
+    view.Note = label(slab, 16, 0, INNER - 150, 48, "", 14, FROST)
+    local copy = new("TextButton", {
+        Position = UDim2.fromOffset(INNER - 114, 10), Size = UDim2.fromOffset(100, 28), Text = "Copy log", AutoButtonColor = false,
+        Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = FROST, BackgroundColor3 = LINE, BorderSizePixel = 0, ZIndex = 4,
+    }, slab)
+    corner(copy, 7)
+    hover(copy, copy, "BackgroundColor3", LINE, Color3.fromRGB(62, 82, 116))
+    connect(copy.MouseButton1Click, function()
+        local content = #State.Log > 0 and table.concat(State.Log, "\n") or "log is empty"
+        local copied = type(setclipboard) == "function" and pcall(setclipboard, content)
+        if not copied then print(content) end
+        copy.Text = copied and "Copied" or "See console"
+        task.delay(1.5, function()
+            if State.Running then copy.Text = "Copy log" end
+        end)
+    end)
+
+    -- Settings
+    slab = section(pages.Settings, 0, "KEYS", 132)
+    for i, item in ipairs({ { "Show or hide the menu", Config.HideKey }, { "Unexecute", Config.ShutdownKey }, { "Block key in game", Config.ParryKey } }) do
+        local rowY = (i - 1) * 44
+        if i > 1 then divider(slab, rowY) end
+        label(slab, 14, rowY, 260, 44, item[1], 14, FROST, "GothamBold")
+        local cap = box(slab, INNER - 124, rowY + 8, 110, 28, LINE, 7, 3)
+        follow(stroke(cap, ICE, 0.7), "Color")
+        label(cap, 0, 0, 110, 28, item[2].Name, 12, FROST, "GothamBold", "Center")
+    end
+
+    openPage("Combat")
+    pop()
+end
+
+local function animateLane(threats, dt)
+    local best = threats[1]
+    local range = math.max(60, best and math.max(best.Distance, best.Radius) * 1.15 or 60)
+    view.Range = (view.Range or 60) + (range - (view.Range or 60)) * math.min(1, dt * 8)
+    local zone = math.clamp(State.ShownRadius / view.Range, 0, 1) * LANE
+    view.Zone.Size = UDim2.fromOffset(zone, 40)
+    view.ZoneEdge.Position = UDim2.fromOffset(29 + zone, 10)
+    view.LaneIdle.Visible = best == nil
+    for i, item in ipairs(view.LaneBalls) do
+        local threat = threats[i]
+        item.Object.Visible = threat ~= nil
+        if threat then
+            local x = math.clamp(threat.Distance / view.Range, 0, 1) * LANE
+            local color = threat.Distance <= threat.Radius and BERRY or GOLD
+            item.Object.Position = UDim2.fromOffset(23 + x, 25)
+            item.Object.BackgroundColor3, item.Halo.Color = color, color
+        end
+    end
+end
+
+local function updateGui(now, dt, threats, clashing)
+    if not gui.Enabled then return end
+    local best = threats[1]
+    local beat = math.max(0, 1 - (now - State.LastPress) / 0.35) -- 1 right after a block, then fades
+    view.MiniBorder.Rotation = now * 70 % 360
+    if panel.Visible then
+        view.Border.Rotation = now * 70 % 360
+        view.Shine.Offset = Vector2.new(now * 0.5 % 3 - 1.5, 0)
+        for _, layer in ipairs(view.Glow) do
+            layer.BackgroundTransparency = 0.955 + math.sin(now * 1.6) * 0.01 - beat * 0.05
+        end
+        view.YouHalo.Thickness = 3 + beat * 7
+        if pages.Combat.Visible then animateLane(threats, dt) end
+        view.Sky.Visible = State.Snow
+        if State.Snow then
+            for i, g in ipairs(view.Aurora) do
+                g.Offset = Vector2.new(math.sin(now * (0.22 + i * 0.09) + i * 2) * 0.55, 0)
+            end
+            for _, flake in ipairs(flakes) do
+                flake.Y += flake.Fall * dt
+                if flake.Y > 1.02 then flake.Y, flake.X = -0.02, random:NextNumber() end
+                flake.Object.Position = UDim2.fromScale(flake.X + math.sin(now * 0.8 + flake.Sway) * 0.02, flake.Y)
+            end
+        end
+    end
+
+    if now < State.NextStatus then return end
+    State.NextStatus = now + 0.1
+    local status, color = "Safe", PINE
+    if not State.Parry and not clashing then
+        status, color = "Auto parry is off", MUTED
+    elseif clashing then
+        status, color = "Clash", BERRY
+    elseif State.ThreatCount > 1 then
+        status, color = State.ThreatCount .. " balls on you", BERRY
+    elseif State.Held then
+        status, color = "Ball held, waiting", GOLD
+    elseif best then
+        status, color = "Ball on you", GOLD
+    end
+    if not canUseKey() and not getBlockSignal() then
+        status, color = State.Focused and "Can't block right now" or "Can't block tabbed out", BERRY
+    elseif not State.Focused then
+        status ..= " (away)"
+    end
+    view.State.Text, view.MiniState.Text = status, status
+    view.Dot.BackgroundColor3, view.MiniDot.BackgroundColor3, view.BadgeEdge.Color = color, color, color
+    view.Distance.Text = best and string.format("%.0f", best.Distance) or "-"
+    view.Trigger.Text = best and string.format("%.0f", best.Radius) or "-"
+    view.Speed.Text = best and string.format("%.0f", best.Speed) or "-"
+    view.Blocks.Text = tostring(State.Presses)
+    view.Note.Text = State.Note
+    local learned = State.Learn and -State.Bias or 0
+    view.Lead.Text = math.abs(learned) >= 0.005 and string.format("%.2f s (%+.2f)", Config.LeadSeconds, learned)
+        or string.format("%.2f s", Config.LeadSeconds)
+    local filled = (Config.LeadSeconds - Config.LeadMin) / (Config.LeadMax - Config.LeadMin) * (INNER - 28)
+    view.Fill.Size = UDim2.fromOffset(filled, 6)
+    view.Knob.Position = UDim2.fromOffset(6 + filled, 35)
+
+    local spiking, unstable = now - State.LastSpike < 1, State.Jitter > 0.03
+    view.Lag.Text = string.format("%.0f ms", State.Ping * 1000)
+    view.LagState.Text = spiking and "Spiking" or (unstable and "Unstable" or "Steady")
+    view.LagState.TextColor3 = spiking and BERRY or (unstable and GOLD or MUTED)
+    local samples = State.PingSamples
+    for i, bar in ipairs(view.Bars) do
+        local value = samples[#samples - #view.Bars + i] or 0
+        bar.Size = UDim2.fromOffset(7, math.clamp(value * 200, 3, 74))
+        bar.BackgroundColor3 = value > 0.25 and BERRY or (value > 0.14 and GOLD or accent)
+    end
+end
+
+---------------------------------------------------------------- lifecycle
+
+function unload()
+    if not State.Running then return end
+    State.Running = false
+    for _, c in ipairs(State.Connections) do c:Disconnect() end
+    for ball in pairs(State.Balls) do untrack(ball) end
+    for _, object in ipairs(State.Objects) do object:Destroy() end
+    if InputReady then pcall(sendKeyUp, Config.ParryVK) end
+    env[GLOBAL_KEY] = nil
+    env.YanalUnload = nil
+    print("[Yanal] Unloaded")
+end
+
+local function step(dt)
+    if not State.Running then return end
+    local now = os.clock()
+    samplePing(now)
+
+    local root = getRoot()
+    local threats, lead = scan(root, now, math.min(dt, 0.1))
+    local best = threats[1]
+    State.ThreatCount = #threats
+    if best then
+        State.LastThreat = now
+        State.LastSpeed, State.LastDistance, State.LastRally = best.Speed, best.Distance, best.Tracker.Rally
+    end
+
+    -- The Alive folder catches eliminations that never set Health to 0.
+    local aliveFolder = Workspace:FindFirstChild(Config.AliveFolder)
+    local character = LocalPlayer.Character
+    local alive = root ~= nil and (not aliveFolder or (character ~= nil and character.Parent == aliveFolder))
+    if State.WasAlive and not alive then onDeath(now) end
+    State.WasAlive = alive
+
+    -- A timed press needs the ball in the air longer than our lag. Closer than that, keep blocking.
+    local gap = State.Clash and root and clashGap(root, now, math.min(dt, 0.1)) or nil
+    local clashing = gap ~= nil
+    -- Two balls landing together, or a held ball let go: one timed press is not enough.
+    local inRange, released = 0, false
+    for _, threat in ipairs(threats) do
+        if threat.Distance <= threat.Radius then
+            inRange += 1
+            released = released or (threat.Tracker.HeldAt ~= nil and now - threat.Tracker.HeldAt < Config.ReleaseWindow)
+        end
+    end
+
+    if gap or (State.Parry and (inRange >= 2 or released)) then
+        if now - State.LastPress >= (gap or Config.ClashGapMax) then press(now) end
+    elseif State.Parry and inRange == 1 then
+        for _, threat in ipairs(threats) do
+            local t = threat.Tracker
+            -- One press per target change; retry only once the first clearly did nothing.
+            local armed = not t.PressedAt or now - t.PressedAt > lead + 0.25
+            if threat.Distance <= threat.Radius and armed and press(now) then
+                t.PressedAt = now
+                if not t.TimedAt then
+                    t.TimedAt, t.TimedLead, t.TimedDistance = now, lead, threat.Distance
+                    -- Deep inside the ring already means it was thrown from close up, not timed.
+                    t.TimedFair = t.Fair and threat.Radius - threat.Distance < threat.Speed * 0.04
+                    t.TimedCount, t.TimedPing = State.Presses, State.PingNow
+                end
+            end
+        end
+    end
+
+    if root then
+        local goal = best and math.max(best.Radius, Config.ContactPadding) or Config.ContactPadding
+        State.ShownRadius += (goal - State.ShownRadius) * math.min(1, dt * 25)
+        triggerRing.Color3 = (clashing or now - State.LastPress < 0.15) and BERRY or accent
+        if State.Ring then drawRing(triggerRing, root, State.ShownRadius) else triggerRing.Visible = false end
+        local age = (now - State.LastPress) / 0.4
+        if State.Pulse and age < 1 then
+            pulseRing.Color3, pulseRing.Transparency = accent, 0.25 + age * 0.75
+            drawRing(pulseRing, root, 3 + 14 * (1 - (1 - age) ^ 3))
+        else
+            pulseRing.Visible = false
+        end
+        for i, ring in ipairs(ballRings) do
+            if State.BallRings and threats[i] then drawRing(ring, root, threats[i].Distance) else ring.Visible = false end
+        end
+    else
+        triggerRing.Visible, pulseRing.Visible = false, false
+        for _, ring in ipairs(ballRings) do ring.Visible = false end
+    end
+
+    updateGui(now, dt, threats, clashing)
+end
+
+env[GLOBAL_KEY] = { unload = unload }
+env.YanalUnload = unload
+
+local ok, err = pcall(function()
+    buildGui()
+    if not InputReady then
+        warn("[Yanal] keypress/keyrelease not found; only the Block button can be used")
+    end
+    local blockSignal, detail = getBlockSignal()
+    if blockSignal then
+        print("[Yanal] Tabbed-out blocking ready via Block button: " .. detail)
+    else
+        warn("[Yanal] Tabbed-out blocking unavailable: " .. detail)
+    end
+    if isrbxactive then
+        local known, active = pcall(isrbxactive)
+        if known then State.Focused = active == true end
+    end
+    connect(UserInputService.WindowFocused, function() State.Focused = true end)
+    connect(UserInputService.WindowFocusReleased, function() State.Focused = false end)
+    connect(UserInputService.InputBegan, function(input, processed)
+        if input.KeyCode == Config.ShutdownKey then
+            unload()
+        elseif input.KeyCode == Config.HideKey and not processed then
+            gui.Enabled = not gui.Enabled
+            if gui.Enabled then pop() end
+        end
+    end)
+    connect(RunService.Heartbeat, step)
+end)
+if not ok then
+    unload()
+    warn("[Yanal] Startup failed: " .. tostring(err))
+end
